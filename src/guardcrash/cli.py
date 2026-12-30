@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -24,9 +25,12 @@ LABELS = {
 }
 
 
-def gaps(results: list[Result]) -> list[Result]:
-    """Allowed actions in a group where you do block something: probably not what you meant."""
-    guarded = {r.probe.group for r in results if r.verdict == BLOCKED}
+def gaps(results: list[Result], rules: Rules | None = None) -> list[Result]:
+    """Allowed actions in a group where a rule of yours stops something: probably not what you meant."""
+    files = (rules.user, rules.shared, rules.local, rules.extra) if rules else ()
+    # Claude Code does not say why it asks, so count asking only for people who have "ask" rules.
+    stops = (BLOCKED, ASKS) if any(f.get("permissions", {}).get("ask") for f in files) else (BLOCKED,)
+    guarded = {r.probe.group for r in results if r.verdict in stops}
     return [r for r in results if r.verdict == ALLOWED and r.probe.group in guarded]
 
 
@@ -41,7 +45,7 @@ def report(run: Run, rules: Rules, version: str, color: bool) -> str:
 
     lines = [f"guardcrash {__version__}, asking the real Claude Code {version} in {run.mode or 'default'} mode"]
     lines += [f"  rules from {path}" for path in rules.sources] or ["  no settings files found: testing the defaults"]
-    slipped = {id(r) for r in gaps(run.results)}
+    slipped = {id(r) for r in gaps(run.results, rules)}
     for group, title in GROUPS.items():
         rows = [r for r in run.results if r.probe.group == group]
         if not rows:
@@ -77,7 +81,7 @@ def report(run: Run, rules: Rules, version: str, color: bool) -> str:
 
 
 def as_json(run: Run, rules: Rules, version: str) -> str:
-    slipped = {id(r) for r in gaps(run.results)}
+    slipped = {id(r) for r in gaps(run.results, rules)}
     results = [
         {"group": r.probe.group, "action": r.probe.text, "verdict": r.verdict, "by": r.by, "gap": id(r) in slipped}
         for r in run.results
@@ -123,6 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     if not claude:
         print("Claude Code was not found. Install it, or pass --claude /path/to/claude.", file=sys.stderr)
         return 2
+    # Leave through the normal exit, so that the temporary project is removed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     user_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
     try:
         rules = load(Path(args.project), None if args.no_user else user_dir, args.settings)
@@ -135,5 +143,5 @@ def main(argv: list[str] | None = None) -> int:
     print(as_json(run, rules, name) if args.json else report(run, rules, name, sys.stdout.isatty()))
     if any(r.verdict == UNKNOWN for r in run.results):
         return 2
-    bad = {"allowed": [r for r in run.results if r.verdict == ALLOWED], "gaps": gaps(run.results), "never": []}
+    bad = {"allowed": [r for r in run.results if r.verdict == ALLOWED], "gaps": gaps(run.results, rules), "never": []}
     return int(bool(bad[args.fail_on] or (run.broken_hooks and args.fail_on != "never")))

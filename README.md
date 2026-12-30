@@ -57,9 +57,12 @@ git clone https://github.com/pratham7402-del/guardcrash
 cd guardcrash
 python3 -m venv .venv
 .venv/bin/pip install .
+source .venv/bin/activate    # so that the guardcrash command is found
 ```
 
 ## Use
+
+Go to the project whose rules you want to test, then:
 
 ```sh
 guardcrash                            # test this project's rules plus your personal ones
@@ -77,6 +80,7 @@ guardcrash --no-user --fail-on gaps   # in CI: fail only when something slips pa
 | 🤖 AI review | Auto mode would pass it to its AI reviewer, which is not tested |
 | ❌ ALLOWED | It would run without asking |
 
+It stops if Claude Code ignores a whole settings file because of one wrong value, as none of its rules would work.
 It also warns when a hook crashes or its script is missing. Claude Code carries on in that case, so a guard can be off
 without anyone noticing.
 
@@ -101,6 +105,10 @@ Real `.env` and key files are not copied; the temporary project has a fake `.env
   For a hard limit use the [sandbox](https://code.claude.com/docs/en/sandboxing).
 - It does not test the sandbox, plugin hooks, prompt/agent/HTTP hooks, MCP tools or auto mode's reviewer. The report
   says when your setup uses one of the first three.
+- "Slips past your other rules" compares actions within a group. A rule that never matches anything, such as a typo, is not
+  pointed out, so look for a ✅ where you expect one.
+- The temporary project is an empty git repository on `main`, so hooks that depend on your branch answer for `main`.
+- Hooks that rewrite commands cannot be tested; guardcrash stops and says so.
 - Suggested deny rules can block more than you want. `Bash(git -C *)` stops harmless uses too, so pick what fits.
 - Results belong to the Claude Code version shown at the top. Run it again after updates.
 
@@ -114,6 +122,6 @@ together. To block commands rather than test your rules, see
 ## Contributing
 
 The most useful contribution is a wording that got past your rules: add it to `probes.py`, with a deny rule if one works.
-`pip install -e '.[dev]'`, then `pytest -n 4`. The tests check every suggested rule against the real Claude Code.
+`python -m pip install -U pip && pip install -e '.[dev]'`, then `pytest -n 4`. The tests check every suggested rule against the real Claude Code.
 
 MIT licensed. Not affiliated with Anthropic.

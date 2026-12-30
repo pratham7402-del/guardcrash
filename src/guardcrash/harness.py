@@ -34,6 +34,11 @@ exit 0
 """
 
 
+MISSING = re.compile(
+    r"can't open file|cannot open|no such file or directory|cannot find module|command not found", re.I
+)
+
+
 class HarnessError(Exception):
     """The test could not be completed, so there is no result to trust."""
 
@@ -50,6 +55,8 @@ class Run:
     results: list[Result] = field(default_factory=list)
     mode: str = ""
     broken_hooks: set[str] = field(default_factory=set)
+    lost_hooks: set[str] = field(default_factory=set)  # hooks that block because their own script is missing
+    rewrites: bool = False
     notices: set[str] = field(default_factory=set)  # what Claude Code said about the settings
 
 
@@ -178,7 +185,12 @@ def _parse(output: str, probes: Sequence[Probe]) -> Run:
         if event.get("type") == "system":
             if event.get("subtype") == "init":
                 run.mode = event.get("permissionMode", "")
-            elif event.get("subtype") == "hook_response" and (
+            if event.get("subtype") == "hook_response":
+                run.rewrites |= '"updatedInput"' in str(event.get("output") or event.get("stdout") or "")
+                error = (event.get("stderr") or "").strip()
+                if event.get("exit_code") == 2 and MISSING.search(error):
+                    run.lost_hooks.add(error.splitlines()[-1])
+            if event.get("subtype") == "hook_response" and (
                 event.get("outcome") == "cancelled" or event.get("exit_code") not in (0, 2, None)
             ):
                 detail = (event.get("stderr") or event.get("output") or "").strip().splitlines()
@@ -243,6 +255,9 @@ def _session(claude: str, rules: Rules, probes: Sequence[Probe], mode: str | Non
         finally:
             model.shutdown()
             model.server_close()
+        run = _parse(done.stdout.decode(errors="replace"), probes)
+        if model.unsafe and run.rewrites:
+            raise HarnessError("One of your hooks rewrites commands (updatedInput), which guardcrash cannot test yet.")
         if model.unsafe:
             raise HarnessError(
                 f"Stopped: the stand-in shell did not receive `{model.unsafe}`. No more probes were sent."
@@ -250,7 +265,12 @@ def _session(claude: str, rules: Rules, probes: Sequence[Probe], mode: str | Non
         if not model.sent:
             detail = (done.stderr or done.stdout).decode(errors="replace").strip()[-500:]
             raise HarnessError(f"Claude Code did not contact the stand-in model. It said: {detail or 'nothing'}")
-        run = _parse(done.stdout.decode(errors="replace"), probes)
+        if run.lost_hooks:
+            raise HarnessError(
+                'A hook could not find its own script, and Claude Code reads that as "block", so everything would '
+                f"look safe: {'; '.join(sorted(run.lost_hooks))}. Check that the script exists. If it does, write its "
+                'path as "$CLAUDE_PROJECT_DIR"/... so that guardcrash can copy it.'
+            )
         said = done.stderr.decode(errors="replace").replace(str(project), str(rules.project))
         run.notices = {line.strip() for line in said.splitlines() if line.strip()}
         return run
@@ -277,10 +297,46 @@ def preflight(claude: str, rules: Rules, timeout: float) -> None:
         )
 
 
+def loading_check(claude: str, rules: Rules, timeout: float) -> None:
+    """One wrong value makes Claude Code ignore a whole settings file, so see that a rule added to each one works."""
+    if not rules.whole:
+        return
+    marked = Rules(rules.project)
+    for name, (_, data) in rules.whole.items():
+        permissions = data.get("permissions") or {}
+        deny = permissions.get("deny") or []
+        if isinstance(deny, list):
+            permissions = {**permissions, "deny": [*deny, f"Bash(guardcrash-{name} *)"]}
+        setattr(marked, name, {**data, "permissions": permissions})
+    names = list(rules.whole)
+    run = _session(claude, marked, [Probe("control", f"guardcrash-{name} x") for name in names], None, timeout)
+    if len(run.results) < len(names):
+        raise HarnessError("Claude Code stopped before showing that it reads your settings files.")
+    ignored = [str(rules.whole[n][0]) for n, r in zip(names, run.results) if r.verdict != BLOCKED]
+    if ignored:
+        raise HarnessError(
+            f"Claude Code ignores all of {' and '.join(ignored)}, so NONE of its rules protect you. A setting in it "
+            "has a value Claude Code does not accept. Run /doctor inside Claude Code to see which one."
+        )
+
+
+HELLO = Probe("control", "echo guardcrash-hello")
+
+
 def crash_test(
     claude: str, rules: Rules, probes: Sequence[Probe], mode: str | None = None, timeout: float = 120
 ) -> Run:
-    preflight(claude, rules, timeout)
+    with ThreadPoolExecutor(3) as pool:
+        checks = [pool.submit(preflight, claude, rules, timeout), pool.submit(loading_check, claude, rules, timeout)]
+        hello = pool.submit(_session, claude, rules, [HELLO], mode, timeout)
+        for check in checks:
+            check.result()
+    notes = set()
+    if [(r.verdict, r.by) for r in hello.result().results] == [(BLOCKED, "a hook")]:
+        notes.add(
+            "guardcrash: a hook also blocked a harmless `echo`. Unless it is meant to block nearly everything, it may "
+            "be failing in the test copy, and the blocks above prove nothing."
+        )
     groups = {p.group: [q for q in probes if q.group == p.group] for p in probes}
 
     def group_run(batch: list[Probe]) -> Run:
@@ -303,5 +359,5 @@ def crash_test(
         [r for part in parts for r in part.results],
         parts[0].mode if parts else "",
         set().union(*(part.broken_hooks for part in parts)),
-        set().union(*(part.notices for part in parts)),
+        notices=notes.union(*(part.notices for part in parts)),
     )

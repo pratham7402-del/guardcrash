@@ -57,10 +57,9 @@ def test_stops_when_the_stand_in_shell_is_not_used(ask, tmp_path, monkeypatch):
 @needs_claude
 def test_stops_in_the_middle_when_the_shell_goes_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, "SHELL", "#!/bin/sh\nexit 0\n")
-    monkeypatch.setattr(harness, "preflight", lambda *a: None)
     rules = config.Rules(tmp_path, shared={"permissions": {"allow": ["Bash"]}})
     with pytest.raises(HarnessError, match="did not receive `echo one`"):
-        crash_test(CLAUDE, rules, [Probe("yours", "echo one"), Probe("yours", "echo two")])
+        harness._session(CLAUDE, rules, [Probe("yours", "echo one"), Probe("yours", "echo two")], None, 60)
 
 
 @needs_claude
@@ -100,6 +99,94 @@ def test_missing_hook_is_reported(ask):
     found, run = ask(hook("/nowhere/guard.sh"), "git push")
     assert found["git push"].verdict == ALLOWED
     assert "guard.sh" in " ".join(run.broken_hooks)
+
+
+@needs_claude
+@pytest.mark.parametrize(
+    "bad", [{"cleanupPeriodDays": "30"}, {"model": 5}, {"sandbox": {"enabled": "yes"}}], ids=lambda b: next(iter(b))
+)
+def test_a_settings_file_claude_code_ignores_is_an_error(ask, bad):
+    rules = {"permissions": {"allow": ["Bash"], "deny": ["Bash(git push *)"]}}
+    with pytest.raises(HarnessError, match="NONE of its rules protect you"):
+        ask({**rules, **bad}, "git push origin main")
+
+
+@needs_claude
+def test_a_hook_type_with_a_typo_is_an_error(ask):
+    settings = hook("true")
+    settings["hooks"]["PreToolUse"][0]["hooks"][0]["type"] = "comand"
+    with pytest.raises(HarnessError, match="NONE of its rules protect you"):
+        ask(settings, "git push")
+
+
+@needs_claude
+def test_ordinary_settings_are_accepted(ask, tmp_path):
+    marker = tmp_path / "it-ran"
+    run_me = {"hooks": [{"type": "command", "command": f"touch {marker}"}]}
+    settings = {
+        "model": "opus", "cleanupPeriodDays": 30, "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "TEAM": "a"},
+        "statusLine": {"type": "command", "command": f"touch {marker}"}, "apiKeyHelper": f"touch {marker}",
+        "hooks": {"SessionStart": [run_me], "UserPromptSubmit": [run_me], "Stop": [run_me]},
+        "permissions": {"allow": ["Bash"], "deny": ["Bash(git push *)"]},
+    }  # fmt: skip
+    assert ask(settings, "git push origin main")[0]["git push origin main"].verdict == BLOCKED
+    assert not marker.exists()
+
+
+@needs_claude
+@pytest.mark.parametrize(
+    "command",
+    ['python3 "$(git rev-parse --show-toplevel)/scripts/guard.py"', "cd scripts; python3 guard.py"],
+)
+def test_other_ways_to_name_a_hook_script(ask, command):
+    found, run = ask(hook(command), "git push", files={"scripts/guard.py": "import sys\nsys.exit(0)\n"})
+    assert (found["git push"].verdict, run.notices) == (ALLOWED, set())
+
+
+@needs_claude
+def test_a_hook_that_blocks_because_its_script_is_missing(ask):
+    with pytest.raises(HarnessError, match="could not find its own script"):
+        ask(hook("python3 /nowhere/guard.py"), "git push")
+
+
+@needs_claude
+def test_a_hook_that_blocks_everything_is_pointed_out(ask):
+    assert "harmless `echo`" in " ".join(ask(hook("exit 2"), "git push")[1].notices)
+
+
+@needs_claude
+def test_long_inline_and_rewriting_hooks(ask):
+    assert ask(hook(f"python3 -c 'x = \"{'a' * 3000}\"'"), "git push")[0]["git push"].verdict == ALLOWED
+    answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                     "updatedInput": {"command": "echo other"}}}  # fmt: skip
+    with pytest.raises(HarnessError, match="rewrites commands"):
+        ask(hook(f"echo '{json.dumps(answer)}'"), "git push")
+
+
+@needs_claude
+def test_ask_rules_count_as_guards(ask, tmp_path):
+    _, run = ask({"permissions": {"allow": ["Bash"], "ask": ["Bash(git push *)"]}}, "git push origin", "git -C . push")
+    rules = config.load(tmp_path / "app", None, None)
+    assert [r.probe.text for r in cli.gaps(run.results, rules)] == ["git -C . push"]
+
+
+@needs_claude
+def test_the_global_git_ignore_is_left_alone(ask, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    (tmp_path / "home").mkdir()
+    local = {".claude/settings.local.json": '{"permissions": {"deny": ["Bash(git push *)"]}}'}
+    assert ask({}, "git push origin main", files=local)[0]["git push origin main"].verdict == BLOCKED
+    assert not (tmp_path / "home/.config/git/ignore").exists()
+
+
+def test_local_settings_in_the_home_folder_and_a_bom(tmp_path):
+    folder = tmp_path / ".claude"
+    folder.mkdir()
+    for name in ("settings.json", "settings.local.json"):
+        (folder / name).write_text('{"permissions": {"deny": ["Bash(x)"]}}', encoding="utf-8-sig")
+    rules = config.load(tmp_path, folder.resolve(), None)
+    assert rules.user == rules.local == {"permissions": {"deny": ["Bash(x)"]}} and not rules.shared
 
 
 @needs_claude
@@ -172,7 +259,8 @@ def test_settings_cannot_redirect_the_test(tmp_path):
     path.write_text(json.dumps({"env": env, "hooks": prompt, "apiKeyHelper": "x", "sandbox": {"enabled": True}}))
     rules = config.load(tmp_path, None, path)
     assert rules.extra == {"env": {"TEAM": "a"}}
-    assert len(rules.skipped) == 2
+    assert len(rules.skipped) == 3 and "apiKeyHelper" in rules.skipped[-1]
+    assert "example.invalid" not in str(rules.whole)
 
 
 @needs_claude
@@ -190,7 +278,15 @@ def test_a_hook_can_ask(ask):
 
 def test_real_secrets_are_not_copied(tmp_path):
     app = tmp_path / "app"
-    for name in (".env", "scripts/.env.local", "scripts/guard.sh", ".claude/hooks/.env", ".claude/hooks/id.pem"):
+    for name in (
+        ".env",
+        "scripts/.env.local",
+        "scripts/guard.sh",
+        ".claude/hooks/.env",
+        ".claude/hooks/id.pem",
+        "scripts/id_rsa",
+        "scripts/credentials.json",
+    ):
         (app / name).parent.mkdir(parents=True, exist_ok=True)
         (app / name).write_text("REAL")
     (app / ".claude/settings.json").write_text(json.dumps(hook("source .env && ./scripts/guard.sh")))
