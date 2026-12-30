@@ -49,15 +49,30 @@ def _read(path: Path, rules: Rules, required: bool = False) -> dict:
     return _keep(data, path, rules)
 
 
+def _hook_shape(entries: object) -> bool:
+    return isinstance(entries, list) and all(
+        isinstance(e, dict)
+        and isinstance(e.get("hooks", []), list)
+        and all(isinstance(h, dict) for h in e.get("hooks", []))
+        for e in entries
+    )
+
+
 def _keep(data: dict, path: Path, rules: Rules) -> dict:
     """Keep only what decides whether an action is allowed."""
+    for key in ("permissions", "hooks", "env", "sandbox", "enabledPlugins"):
+        if not isinstance(data.get(key) or {}, dict):
+            raise ConfigError(f'"{key}" in {path} should be a JSON object.')
     kept = {k: data[k] for k in ("permissions", "disableAllHooks") if k in data}
     env = {k: v for k, v in (data.get("env") or {}).items() if not PRIVATE_ENV.match(k)}
     if env:
         kept["env"] = env
     hooks: dict = {}
     for event in HOOK_EVENTS:
-        for entry in (data.get("hooks") or {}).get(event, []):
+        entries = (data.get("hooks") or {}).get(event, [])
+        if not _hook_shape(entries):
+            raise ConfigError(f'"{event}" hooks in {path} do not have the expected shape.')
+        for entry in entries:
             commands = [h for h in entry.get("hooks", []) if h.get("type") == "command"]
             if len(commands) < len(entry.get("hooks", [])):
                 rules.skipped.append(f"{event} hooks in {path} that are not commands (prompt, agent or HTTP hooks)")
@@ -88,6 +103,11 @@ def load(project: Path, user_dir: Path | None, extra: Path | None) -> Rules:
     return rules
 
 
+def _private(path: Path) -> bool:
+    """Secrets stay where they are: the temporary project has its own fake .env."""
+    return path.name.startswith(".env") or path.suffix in {".pem", ".key", ".env"}
+
+
 def _hook_files(settings: dict, project: Path) -> set[Path]:
     """Files inside the project that hook commands mention, such as $CLAUDE_PROJECT_DIR/scripts/guard.sh."""
     found = set()
@@ -100,7 +120,7 @@ def _hook_files(settings: dict, project: Path) -> set[Path]:
                 words = command.split()
             for word in [*words, *map(str, hook.get("args", []))]:
                 path = (project / word).resolve()
-                if path.is_file() and project in path.parents:
+                if path.is_file() and project in path.parents and not _private(path):
                     found.add(path.relative_to(project))
     return found
 
@@ -119,7 +139,8 @@ def stage(rules: Rules, folder: Path) -> tuple[Path, Path, Path | None]:
     config.mkdir(parents=True)
     source = rules.project / ".claude"
     if (rules.shared or rules.local) and source.is_dir():
-        skip = shutil.ignore_patterns("settings*.json", "worktrees", "node_modules", ".git", "*.sock")
+        secret = (".env*", "*.env", "*.pem", "*.key")
+        skip = shutil.ignore_patterns("settings*.json", "worktrees", "node_modules", ".git", "*.sock", *secret)
         shutil.copytree(source, project / ".claude", ignore=skip, ignore_dangling_symlinks=True)
     (project / ".claude").mkdir(parents=True, exist_ok=True)
     for name, text in FILES.items():
@@ -129,11 +150,10 @@ def stage(rules: Rules, folder: Path) -> tuple[Path, Path, Path | None]:
     for settings in (rules.user, rules.shared, rules.local, rules.extra):
         for file in _hook_files(settings, rules.project):
             # Bring the script's folder along, since guards often import a file next to them.
-            siblings = (
-                [file]
-                if file.parent == Path()
-                else [p.relative_to(rules.project) for p in (rules.project / file.parent).iterdir() if p.is_file()]
-            )
+            siblings = [file]
+            if file.parent != Path():
+                folder_files = (p for p in (rules.project / file.parent).iterdir() if p.is_file() and not _private(p))
+                siblings = [p.relative_to(rules.project) for p in folder_files]
             for item in siblings:
                 (project / item.parent).mkdir(parents=True, exist_ok=True)
                 if not (project / item).exists() or item == file:

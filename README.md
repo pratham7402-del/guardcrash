@@ -88,11 +88,12 @@ guardcrash copies your rules into a temporary project and starts your own `claud
 2. **A stand-in shell** writes down each command and exits, so an allowed command goes nowhere.
 
 The decision in between is made by Claude Code itself, including your hooks. Before the first risky question, harmless
-ones prove that both stand-ins are in use. After every allowed command it checks again, and stops if the stand-in shell
+ones prove that both stand-ins are in use and that rules and hooks are obeyed. After every allowed command it checks again, and stops if the stand-in shell
 did not receive it.
 
 **Your own hooks do run,** because they are part of what is tested: only command hooks for `PreToolUse` and
 `PermissionRequest`. If one of them sends a message or writes a log, it will do so here.
+Real `.env` and key files are not copied; the temporary project has a fake `.env`.
 
 ## What it cannot tell you
 

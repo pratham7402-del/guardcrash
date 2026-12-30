@@ -173,3 +173,35 @@ def test_settings_cannot_redirect_the_test(tmp_path):
     rules = config.load(tmp_path, None, path)
     assert rules.extra == {"env": {"TEAM": "a"}}
     assert len(rules.skipped) == 2
+
+
+@needs_claude
+def test_a_slow_hook_is_reported(ask):
+    found, run = ask(hook("sleep 5", timeout=1), "git push")
+    assert found["git push"].verdict == ALLOWED
+    assert run.broken_hooks == {"PreToolUse:Bash: timed out"}
+
+
+@needs_claude
+def test_a_hook_can_ask(ask):
+    answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+    assert ask(hook(f"echo '{json.dumps(answer)}'"), "git push")[0]["git push"].verdict == ASKS
+
+
+def test_real_secrets_are_not_copied(tmp_path):
+    app = tmp_path / "app"
+    for name in (".env", "scripts/.env.local", "scripts/guard.sh", ".claude/hooks/.env", ".claude/hooks/id.pem"):
+        (app / name).parent.mkdir(parents=True, exist_ok=True)
+        (app / name).write_text("REAL")
+    (app / ".claude/settings.json").write_text(json.dumps(hook("source .env && ./scripts/guard.sh")))
+    project, _, _ = config.stage(config.load(app, None, None), tmp_path / "out")
+    copied = {str(p.relative_to(project)) for p in project.rglob("*") if p.is_file() and p.read_bytes() == b"REAL"}
+    assert copied == {"scripts/guard.sh"}
+
+
+@pytest.mark.parametrize("bad", [{"hooks": {"PreToolUse": "x"}}, {"hooks": ["x"]}, {"permissions": [1]}, {"env": "x"}])
+def test_malformed_settings_are_an_error(tmp_path, bad):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(bad))
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path, None, path)

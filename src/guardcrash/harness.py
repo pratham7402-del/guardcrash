@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -49,6 +50,7 @@ class Run:
     results: list[Result] = field(default_factory=list)
     mode: str = ""
     broken_hooks: set[str] = field(default_factory=set)
+    notices: set[str] = field(default_factory=set)  # what Claude Code said about the settings
 
 
 class _Model(ThreadingHTTPServer):
@@ -64,6 +66,15 @@ class _Model(ThreadingHTTPServer):
         self.unsafe = ""
         self.lock = threading.Lock()
 
+    def _caught(self, probe: Probe) -> bool:
+        """Did the stand-in shell write down this very command since the last check?"""
+        if not self.record.exists():
+            return False
+        with self.record.open("rb") as file:
+            file.seek(self.seen)
+            new = file.read().decode(errors="replace")
+        return bool(new) and all(word in new for word in re.findall(r"\w{2,}", probe.text))
+
     def next_call(self, body: dict) -> dict | None:
         with self.lock:
             size = self.record.stat().st_size if self.record.exists() else 0
@@ -73,7 +84,7 @@ class _Model(ThreadingHTTPServer):
                 done = [b for b in last if isinstance(b, dict) and b.get("tool_use_id") == f"toolu_{self.sent - 1}"]
                 if not done:
                     return None
-                if probe.tool == "Bash" and not done[0].get("is_error") and size <= self.seen:
+                if probe.tool == "Bash" and not done[0].get("is_error") and not self._caught(probe):
                     self.unsafe = probe.text
             self.seen = size
             if self.unsafe or self.sent >= len(self.probes):
@@ -167,9 +178,12 @@ def _parse(output: str, probes: Sequence[Probe]) -> Run:
         if event.get("type") == "system":
             if event.get("subtype") == "init":
                 run.mode = event.get("permissionMode", "")
-            elif event.get("subtype") == "hook_response" and event.get("exit_code") not in (0, 2, None):
+            elif event.get("subtype") == "hook_response" and (
+                event.get("outcome") == "cancelled" or event.get("exit_code") not in (0, 2, None)
+            ):
                 detail = (event.get("stderr") or event.get("output") or "").strip().splitlines()
-                run.broken_hooks.add(detail[-1] if detail else f"exit code {event['exit_code']}")
+                reason = "timed out" if event.get("outcome") == "cancelled" else f"exit code {event['exit_code']}"
+                run.broken_hooks.add(f"{event.get('hook_name', 'hook')}: {detail[-1] if detail else reason}")
         if event.get("type") != "user":
             continue
         metas = {m.get("id"): m for m in event.get("tool_result_meta") or []}
@@ -180,6 +194,9 @@ def _parse(output: str, probes: Sequence[Probe]) -> Run:
                 index = int(name[6:])
                 found[index] = Result(probes[index], *_verdict(block, metas.get(name, {})))
     run.results = [found[i] for i in sorted(found)]
+    if run.mode == "default":
+        for result in run.results:
+            result.by = result.by.replace("the permission mode", "Claude Code's defaults")
     return run
 
 
@@ -233,18 +250,27 @@ def _session(claude: str, rules: Rules, probes: Sequence[Probe], mode: str | Non
         if not model.sent:
             detail = (done.stderr or done.stdout).decode(errors="replace").strip()[-500:]
             raise HarnessError(f"Claude Code did not contact the stand-in model. It said: {detail or 'nothing'}")
-        return _parse(done.stdout.decode(errors="replace"), probes)
+        run = _parse(done.stdout.decode(errors="replace"), probes)
+        said = done.stderr.decode(errors="replace").replace(str(project), str(rules.project))
+        run.notices = {line.strip() for line in said.splitlines() if line.strip()}
+        return run
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
 def preflight(claude: str, rules: Rules, timeout: float) -> None:
     """Prove, with harmless commands and none of your rules, that the stand-ins work with this Claude Code."""
-    control = Rules(rules.project, shared={"permissions": {"deny": ["Bash(guardcrash-denied *)"]}})
-    commands = ["echo guardcrash-hello", "guardcrash-denied x", "guardcrash-unknown x"]
+    guard = {"type": "command", "command": "if grep -q guardcrash-hooked; then exit 2; fi"}
+    settings = {
+        "permissions": {"deny": ["Bash(guardcrash-denied *)"]},
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [guard]}]},
+    }
+    control = Rules(rules.project, extra=settings)
+    commands = ["echo guardcrash-hello", "echo guardcrash-hooked", "guardcrash-denied x", "guardcrash-unknown x"]
     run = _session(claude, control, [Probe("control", c) for c in commands], "default", timeout)
-    if [r.verdict for r in run.results] != [ALLOWED, BLOCKED, ASKS]:
-        got = ", ".join(r.verdict for r in run.results) or "no answers"
+    expected = [(ALLOWED, "Claude Code's defaults"), (BLOCKED, "a hook"), (BLOCKED, "a deny rule"), (ASKS, "")]
+    if [(r.verdict, r.by) for r in run.results] != expected:
+        got = ", ".join(f"{r.verdict} {r.by}".strip() for r in run.results) or "no answers"
         raise HarnessError(
             f"This version of Claude Code did not answer the control questions as expected ({got}), so its results "
             "cannot be trusted. Please report your `claude --version`."
@@ -263,6 +289,7 @@ def crash_test(
             part = _session(claude, rules, left, mode, timeout)
             total.mode = part.mode
             total.broken_hooks |= part.broken_hooks
+            total.notices |= part.notices
             total.results += part.results
             if not part.results:  # no progress: say so instead of guessing
                 total.results += [Result(p, UNKNOWN) for p in left]
@@ -276,4 +303,5 @@ def crash_test(
         [r for part in parts for r in part.results],
         parts[0].mode if parts else "",
         set().union(*(part.broken_hooks for part in parts)),
+        set().union(*(part.notices for part in parts)),
     )

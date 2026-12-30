@@ -60,6 +60,8 @@ def report(run: Run, rules: Rules, version: str, color: bool) -> str:
     if run.broken_hooks:
         lines += ["", paint("WARNING: a hook failed, and Claude Code carries on as if it were not there:", "31")]
         lines += [f"  {text}" for text in sorted(run.broken_hooks)]
+    if run.notices:
+        lines += ["", "Claude Code said about these settings:", *(f"  {text}" for text in sorted(run.notices))]
     rules_to_add, no_rule = fixes(run.results)
     if rules_to_add:
         lines += ["", 'Deny rules that would stop these. Add the ones you want to "permissions": {"deny": [...]}:']
@@ -81,7 +83,8 @@ def as_json(run: Run, rules: Rules, version: str) -> str:
         for r in run.results
     ]
     data = {"claude": version, "mode": run.mode, "sources": [str(p) for p in rules.sources], "results": results}
-    data.update(broken_hooks=sorted(run.broken_hooks), suggested_deny=fixes(run.results)[0], not_covered=rules.skipped)
+    data.update(broken_hooks=sorted(run.broken_hooks), notices=sorted(run.notices))
+    data.update(suggested_deny=fixes(run.results)[0], not_covered=rules.skipped)
     return json.dumps(data, indent=2)
 
 
