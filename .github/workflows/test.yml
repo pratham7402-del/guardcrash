@@ -1,0 +1,21 @@
+name: Tests
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule: [{ cron: "0 6 * * 1" }] # Claude Code changes often
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ matrix.python }}" }
+      - run: npm install -g @anthropic-ai/claude-code
+      - run: pip install -e '.[dev]'
+      - run: ruff check . && ruff format --check .
+      - run: claude --version && pytest -n 4
